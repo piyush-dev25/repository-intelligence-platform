@@ -6,3 +6,4 @@ from app.db.database import Base
 from app.models.user import User
 from app.models.repository import Repository, RepositoryFile
 from app.models.file_knowledge import FileKnowledge
+from app.models.file_dependency import FileDependency

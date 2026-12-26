@@ -64,3 +64,18 @@ def get_knowledge_by_repository(db: Session, repository_id: int) -> list[FileKno
         .where(RepositoryFile.repository_id == repository_id)
     )
     return db.execute(statement).scalars().all()
+
+
+# Gets every (file, knowledge) pair for a repo in ONE joined query, so the
+# graph pass can read each file's path next to its imports without a
+# separate lookup per file.
+def get_knowledge_with_files_by_repository(
+    db: Session, repository_id: int,
+) -> list[tuple[RepositoryFile, FileKnowledge]]:
+    statement = (
+        select(RepositoryFile, FileKnowledge)
+        .join(FileKnowledge, FileKnowledge.repository_file_id == RepositoryFile.id)
+        .where(RepositoryFile.repository_id == repository_id)
+        .order_by(RepositoryFile.path)
+    )
+    return [tuple(row) for row in db.execute(statement).all()]

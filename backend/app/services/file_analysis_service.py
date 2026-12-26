@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.models.repository import Repository, RepositoryFile, RepositoryStatus
 from app.models.file_knowledge import FileKnowledge
 from app.services.extractors.registry import get_extractor
+from app.services.graph.graph_service import build_dependency_graph
 from app.services.llm_service import llm_service, DailyLimitReached, LLMNotConfiguredError
 from app.data_access.file_knowledge_data_access import (
     create_knowledge,
@@ -220,7 +221,7 @@ def _pause_for_daily_limit(
 
 # Runs the full analysis for a repo, in passes:
 #   1. structure (Tree-sitter, no LLM) for every supported file
-#   2. dependency graph - coming in task 5.4
+#   2. dependency graph (no LLM) - resolves imports into stored edges
 #   3. LLM summaries for files missing one, then the repo-level summary
 # Ends ANALYZED, or PAUSED if the daily LLM quota runs out. Any other
 # unexpected error propagates to the background runner, which marks FAILED.
@@ -234,8 +235,9 @@ def analyze_repository(db: Session, repository: Repository) -> dict:
     _run_structure_pass(db, repository, files, progress)
     _write_progress(db, repository, progress)
 
-    # --- Pass 2: dependency graph (task 5.4) goes here ---
-    # It only needs the structure saved above, never the LLM quota.
+    # --- Pass 2: dependency graph (no LLM) ---
+    # Only needs the structure saved above, never the LLM quota.
+    build_dependency_graph(db, repository, files)
 
     # --- Pass 3: LLM summaries, then the repo-level summary ---
     summary_pass_finished = False

@@ -12,6 +12,7 @@ from app.models.user import User
 from app.models.repository import Repository, RepositoryFile
 
 from app.models.file_knowledge import FileKnowledge
+from app.models.file_dependency import FileDependency
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

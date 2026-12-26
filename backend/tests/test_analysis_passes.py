@@ -6,6 +6,7 @@ from groq import AuthenticationError
 
 from app.models.repository import RepositoryStatus
 from app.services import file_analysis_service as analysis
+from app.services.graph import graph_service
 from app.services import llm_service as llm_module
 from app.services.llm_service import DailyLimitReached, LLMNotConfiguredError, LLMService
 
@@ -95,6 +96,14 @@ def make_repo(tmp_path, monkeypatch):
             lambda path: FakeExtractor() if path.endswith(".py") else None,
         )
         monkeypatch.setattr(analysis, "_summarize_file", lambda path, code: summarize(path))
+
+        # Pass 2 (dependency graph): read knowledge from the fake store, save nothing.
+        by_id = {f.id: f for f in files}
+        monkeypatch.setattr(
+            graph_service, "get_knowledge_with_files_by_repository",
+            lambda db, rid: [(by_id[fid], k) for fid, k in store.knowledge.items()],
+        )
+        monkeypatch.setattr(graph_service, "replace_repository_dependencies", lambda db, rid, edges: None)
 
         return repository, files
 
