@@ -1,6 +1,8 @@
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.models.file_dependency import EDGE_INTERNAL, FileDependency
+from app.models.file_knowledge import FileKnowledge
 from app.models.repository import RepositoryFile
 
 
@@ -19,6 +21,27 @@ def create_repository_files(
 def get_files_by_repository(db: Session, repository_id: int) -> list[RepositoryFile]:
     statement = select(RepositoryFile).where(
         RepositoryFile.repository_id == repository_id
+    )
+    return db.execute(statement).scalars().all()
+
+
+# Gets the repo's files that some other file imports but that have no
+# FileKnowledge row - e.g. logo.svg, data.json, or a file that failed to
+# parse. The graph needs these as nodes, or the edges to them would dangle.
+def get_imported_files_without_knowledge(db: Session, repository_id: int) -> list[RepositoryFile]:
+    imported_file_ids = select(FileDependency.target_file_id).where(
+        FileDependency.repository_id == repository_id,
+        FileDependency.kind == EDGE_INTERNAL,
+    )
+    statement = (
+        select(RepositoryFile)
+        .outerjoin(FileKnowledge, FileKnowledge.repository_file_id == RepositoryFile.id)
+        .where(
+            RepositoryFile.repository_id == repository_id,
+            RepositoryFile.id.in_(imported_file_ids),
+            FileKnowledge.id.is_(None),
+        )
+        .order_by(RepositoryFile.path)
     )
     return db.execute(statement).scalars().all()
 

@@ -3,8 +3,10 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.schemas.graph import RepositoryGraphOut
 from app.schemas.repository import RepositoryCreate, RepositoryOut, RepositoryStatusOut
 from app.services.auth_service import get_current_user
+from app.services.graph.graph_view_service import build_graph_view
 from app.services.repository_service import (
     get_repository_for_owner,
     list_user_repositories,
@@ -78,6 +80,21 @@ def get_repository_status(
 ):
     current_user = get_current_user(db, credentials.credentials)
     return get_repository_for_owner(db, repository_id, current_user.id)
+
+# Returns the repo's whole dependency graph (nodes + edges) for the
+# frontend to draw. Empty lists, not an error, if it isn't analyzed yet.
+@router.get(
+    "/{repository_id}/graph",
+    response_model=RepositoryGraphOut,
+)
+def get_repository_graph(
+    repository_id: int,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db),
+):
+    current_user = get_current_user(db, credentials.credentials)
+    repository = get_repository_for_owner(db, repository_id, current_user.id)
+    return build_graph_view(db, repository)
 
 # Accepts an uploaded zip file for a repo that was registered as
 # source_type "upload", saves + unzips it, and updates its status.
