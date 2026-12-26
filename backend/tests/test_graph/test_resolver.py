@@ -279,5 +279,63 @@ def test_web_missing_file_is_unresolved():
     assert resolve("index.html", "css", imp("nope.css", is_relative=True), WEB_REPO) == [UNRESOLVED]
 
 
+def test_web_root_path_in_a_subfolder_app():
+    files = ["client/index.html", "client/src/main.jsx", "client/public/vite.svg"]
+    assert resolve("client/index.html", "html", imp("/src/main.jsx"), files) == [internal("client/src/main.jsx")]
+    assert resolve("client/index.html", "html", imp("/vite.svg"), files) == [internal("client/public/vite.svg")]
+
+
+def test_web_root_path_from_root_level_file():
+    files = ["index.html", "src/main.jsx", "public/vite.svg"]
+    assert resolve("index.html", "html", imp("/src/main.jsx"), files) == [internal("src/main.jsx")]
+    assert resolve("index.html", "html", imp("/vite.svg"), files) == [internal("public/vite.svg")]
+
+
+def test_web_root_path_closest_folder_wins():
+    files = ["logo.svg", "client/public/logo.svg", "client/pages/about.html"]
+    # client/public/ is closer than the repo root, even though it's a public/ match.
+    assert resolve("client/pages/about.html", "html", imp("/logo.svg"), files) == [internal("client/public/logo.svg")]
+    # Within one folder, the direct file is tried before public/.
+    assert resolve("client/pages/about.html", "html", imp("/logo.svg"), files + ["client/logo.svg"]) == [
+        internal("client/logo.svg"),
+    ]
+
+
+def test_web_root_path_missing_is_unresolved():
+    files = ["client/index.html", "client/src/main.jsx"]
+    assert resolve("client/index.html", "html", imp("/missing.js"), files) == [UNRESOLVED]
+    assert resolve("client/index.html", "html", imp("/"), files) == [UNRESOLVED]
+    assert resolve("client/index.html", "html", imp("/../client/src/main.jsx"), files) == [UNRESOLVED]
+
+
+def test_css_package_imports_are_external():
+    assert resolve("css/site.css", "css", imp("tailwindcss"), WEB_REPO) == [external("tailwindcss")]
+    assert resolve("css/site.css", "css", imp("tailwindcss/base"), WEB_REPO) == [external("tailwindcss")]
+    assert resolve("css/site.css", "css", imp("@scope/pkg/x"), WEB_REPO) == [external("@scope/pkg")]
+
+
+def test_css_real_file_wins_over_package():
+    files = ["css/site.css", "css/tailwindcss/base"]
+    assert resolve("css/site.css", "css", imp("tailwindcss/base"), files) == [internal("css/tailwindcss/base")]
+
+
+def test_css_file_name_is_never_a_package():
+    assert resolve("css/site.css", "css", imp("theme.css"), WEB_REPO + ["css/theme.css"]) == [
+        internal("css/theme.css"),
+    ]
+    assert resolve("css/site.css", "css", imp("theme.css"), WEB_REPO) == [UNRESOLVED]
+    assert resolve("css/site.css", "css", imp("theme.css?v=2"), WEB_REPO) == [UNRESOLVED]
+
+
+def test_css_missing_path_is_unresolved_not_a_package():
+    for module in ("./missing", "../missing", "/missing"):
+        assert resolve("css/site.css", "css", imp(module), WEB_REPO) == [UNRESOLVED]
+
+
+def test_html_bare_name_is_never_a_package():
+    assert resolve("index.html", "html", imp("tailwindcss"), WEB_REPO) == [UNRESOLVED]
+    assert resolve("index.html", "html", imp("tailwindcss/base"), WEB_REPO) == [UNRESOLVED]
+
+
 def test_unknown_language_is_ignored():
     assert resolve("main.go", "go", imp("fmt"), ["main.go"]) == []

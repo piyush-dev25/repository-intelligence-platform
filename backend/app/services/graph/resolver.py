@@ -55,7 +55,7 @@ def resolve_import(
     if language in JS_LANGUAGES:
         return _resolve_js(importing_path, module, repo_files, alias_rules)
     if language in WEB_LANGUAGES:
-        return _resolve_web(importing_path, module, repo_files)
+        return _resolve_web(importing_path, language, module, repo_files)
     return []
 
 
@@ -266,8 +266,10 @@ def _js_external_name(module: str) -> str:
 
 # HTML <script src>/<link href> and CSS @import: URLs become external nodes
 # named by their host, data: URLs are ignored, everything else is a path
-# relative to the importing file ("/x" = from the repo root), exact match only.
-def _resolve_web(importing_path: str, module: str, repo_files: set[str]) -> list[ResolvedImport]:
+# relative to the importing file ("/x" = from the web root, see
+# _find_web_root_path), exact match only. A CSS import that matches no file
+# and doesn't look like one ("tailwindcss/base") is an outside package.
+def _resolve_web(importing_path: str, language: str, module: str, repo_files: set[str]) -> list[ResolvedImport]:
     cleaned = module.split("#", 1)[0].split("?", 1)[0].strip()
     if not cleaned or cleaned.lower().startswith("data:"):
         return []
@@ -278,10 +280,31 @@ def _resolve_web(importing_path: str, module: str, repo_files: set[str]) -> list
         return [_external(host)] if host else [_unresolved()]
 
     if cleaned.startswith("/"):
-        path = _join_and_normalize("", cleaned.lstrip("/"))
+        path = _find_web_root_path(importing_path, cleaned, repo_files)
     else:
         path = _join_and_normalize(_folder_of(importing_path), cleaned)
 
     if path and path in repo_files:
         return [_internal(path)]
+    if language == "css" and not cleaned.startswith((".", "/")) and not lowered.endswith(".css"):
+        return [_external(_js_external_name(cleaned))]
     return [_unresolved()]
+
+
+# Finds the file a "/x" path means. "/" is the web app's root, which may be a
+# subfolder of the repo (e.g. client/), so start at the importing file's folder
+# and walk up to the repo root. Each folder is tried as <folder>/x, then
+# <folder>/public/x, because tools like Vite serve public/ from "/".
+def _find_web_root_path(importing_path: str, module: str, repo_files: set[str]) -> str | None:
+    target = _join_and_normalize("", module.lstrip("/"))
+    if not target:
+        return None  # just "/", or climbed above the root
+
+    folder = _folder_of(importing_path)
+    while True:
+        for candidate in (posixpath.join(folder, target), posixpath.join(folder, "public", target)):
+            if candidate in repo_files:
+                return candidate
+        if folder == "":
+            return None
+        folder = _folder_of(folder)
