@@ -22,3 +22,16 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # Which Groq model to use - kept configurable so switching models
 # doesn't require touching code.
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+# Cloudflare Workers AI - the provider that turns text into vectors.
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
+
+# Which embedding model to use, and how many numbers each of its vectors has.
+# Changing either means every repo must be embedded again.
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "@cf/qwen/qwen3-embedding-0.6b")
+EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", 1024))
+
+# Qdrant - the database the vectors are stored in and searched with.
+QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
+QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "code_chunks")
