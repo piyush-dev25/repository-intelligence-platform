@@ -29,6 +29,10 @@ class FileKnowledge(Base):
     # RepositoryFile.content_hash on re-scan to decide whether to re-summarize.
     source_content_hash: Mapped[str] = mapped_column(String(64))
 
+    # Identifies what was last stored in Qdrant for this file (content, model
+    # and chunker version combined). Null = not stored yet.
+    embedded_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

@@ -6,6 +6,8 @@ from groq import AuthenticationError
 
 from app.models.repository import RepositoryStatus
 from app.services import file_analysis_service as analysis
+from app.services.embeddings.embedding_service import EmbeddingNotConfiguredError
+from app.services.embeddings.index_service import EmbeddingPassResult
 from app.services.graph import graph_service
 from app.services import llm_service as llm_module
 from app.services.llm_service import DailyLimitReached, LLMNotConfiguredError, LLMService
@@ -104,6 +106,12 @@ def make_repo(tmp_path, monkeypatch):
             lambda db, rid: [(by_id[fid], k) for fid, k in store.knowledge.items()],
         )
         monkeypatch.setattr(graph_service, "replace_repository_dependencies", lambda db, rid, edges: None)
+
+        # Pass 3 (embeddings): every file is stored without trouble.
+        monkeypatch.setattr(
+            analysis, "embed_repository",
+            lambda db, repo, rows: EmbeddingPassResult(embedded_count=len(rows), daily_limit_reached=False),
+        )
 
         return repository, files
 
@@ -267,6 +275,97 @@ def test_llm_not_configured_propagates(make_repo):
     # Structure was saved before the LLM was ever needed.
     assert set(store.knowledge) == {1, 2}
     assert RepositoryStatus.ANALYZED not in [status for status, _ in store.statuses]
+
+
+# --------------------------------------------------------- embedding pass
+
+# Makes the fake embedding pass hit its daily quota after `embedded_count` files.
+def use_up_embedding_quota(monkeypatch, embedded_count):
+    monkeypatch.setattr(
+        analysis, "embed_repository",
+        lambda db, repo, rows: EmbeddingPassResult(embedded_count, daily_limit_reached=True),
+    )
+
+
+def test_passes_run_in_order(make_repo, monkeypatch):
+    build, store = make_repo
+    order = []
+
+    def summarize(path):
+        order.append(f"summary {path}")
+        return "summary"
+
+    repository, _ = build({"a.py": "1", "bad.py": "BROKEN", "notes.txt": "text"}, summarize)
+
+    def fake_graph(db, repo, files):
+        assert set(store.knowledge) == {1}  # structure is already saved
+        order.append("graph")
+
+    def fake_embed(db, repo, rows):
+        order.append(f"embed {[file.path for file, _ in rows]}")  # only files with fresh structure
+        return EmbeddingPassResult(len(rows), daily_limit_reached=False)
+
+    monkeypatch.setattr(analysis, "build_dependency_graph", fake_graph)
+    monkeypatch.setattr(analysis, "embed_repository", fake_embed)
+
+    analysis.analyze_repository(None, repository)
+
+    assert order == ["graph", "embed ['a.py']", "summary a.py", "summary __repo__"]
+
+
+def test_embedding_quota_pauses_after_the_summaries_ran(make_repo, monkeypatch):
+    build, store = make_repo
+    repository, _ = build({"a.py": "1", "b.py": "2", "c.py": "3"}, ScriptedLLM())
+    use_up_embedding_quota(monkeypatch, embedded_count=1)
+
+    result = analysis.analyze_repository(None, repository)
+
+    assert store.statuses == [
+        (RepositoryStatus.ANALYZING, None),
+        (RepositoryStatus.PAUSED,
+         "Daily embedding quota reached: 1 of 3 files searchable. Run analysis again later to continue."),
+    ]
+    assert result == {"analyzed_count": 3, "failed_count": 0, "skipped_count": 0, "daily_limit_reached": True}
+    assert repository.repo_summary == "repo summary"  # finished, so it must not be cleared
+
+
+@pytest.mark.parametrize("llm, llm_message", [
+    (ScriptedLLM(quota_after=2), "Daily LLM quota reached: 2 of 3 files summarized."),
+    (ScriptedLLM(quota_on_repo_summary=True),
+     "Daily LLM quota reached before the repository summary was generated (3 of 3 files summarized)."),
+])
+def test_both_quotas_are_mentioned(make_repo, monkeypatch, llm, llm_message):
+    build, store = make_repo
+    repository, _ = build({"a.py": "1", "b.py": "2", "c.py": "3"}, llm)
+    use_up_embedding_quota(monkeypatch, embedded_count=1)
+
+    analysis.analyze_repository(None, repository)
+
+    assert store.statuses[-1] == (
+        RepositoryStatus.PAUSED,
+        f"Daily embedding quota reached: 1 of 3 files searchable. {llm_message} "
+        f"Run analysis again later to continue.",
+    )
+
+
+@pytest.mark.parametrize("error", [
+    EmbeddingNotConfiguredError("CLOUDFLARE_API_TOKEN must be set"),
+    RuntimeError("Can't reach Qdrant"),
+])
+def test_embedding_setup_problems_propagate(make_repo, monkeypatch, error):
+    build, store = make_repo
+    llm = ScriptedLLM()
+    repository, _ = build({"a.py": "1"}, llm)
+
+    def broken(db, repo, rows):
+        raise error
+
+    monkeypatch.setattr(analysis, "embed_repository", broken)
+
+    with pytest.raises(type(error)):
+        analysis.analyze_repository(None, repository)
+    assert llm.calls == []
+    assert set(store.knowledge) == {1}  # structure was saved before
 
 
 def test_llm_service_starts_without_key(monkeypatch):

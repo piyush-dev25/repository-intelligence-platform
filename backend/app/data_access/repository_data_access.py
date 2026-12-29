@@ -92,6 +92,16 @@ def update_repository_analysis_summary(
     db.refresh(db_repo)
     return db_repo
 
+
+# Saves how many of the repo's files are searchable right now, so a client
+# polling the status endpoint sees the embedding pass move.
+def update_repository_embedded_count(db: Session, db_repo: Repository, embedded_file_count: int) -> Repository:
+    db_repo.embedded_file_count = embedded_file_count
+    db.commit()
+    db.refresh(db_repo)
+    return db_repo
+
+
 # Saves the repo-level summary. None clears it, e.g. when it went stale
 # because new file summaries arrived but the repo summary couldn't be redone.
 def update_repository_summary(db: Session, db_repo: Repository, repo_summary: str | None) -> Repository:

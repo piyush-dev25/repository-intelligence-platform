@@ -2,6 +2,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from app.core.config import EMBEDDING_DIMENSIONS, QDRANT_COLLECTION, QDRANT_URL
 
@@ -34,9 +35,15 @@ def _match_all(**fields: int | str) -> models.Filter:
 
 # Makes sure the shared collection exists and fits our vectors. Never deletes
 # anything: if the vector size is wrong it raises, and a human decides.
+# Always called first, so this is also where "Qdrant is off" gets noticed.
 def ensure_collection() -> None:
     client = _get_client()
-    if client.collection_exists(QDRANT_COLLECTION):
+    try:
+        exists = client.collection_exists(QDRANT_COLLECTION)
+    except ResponseHandlingException as exc:
+        raise RuntimeError(f"Can't reach Qdrant at {QDRANT_URL}. Is Docker running?") from exc
+
+    if exists:
         vectors = client.get_collection(QDRANT_COLLECTION).config.params.vectors
         size = getattr(vectors, "size", None)
         if size != EMBEDDING_DIMENSIONS:
@@ -57,6 +64,17 @@ def ensure_collection() -> None:
         client.create_payload_index(
             QDRANT_COLLECTION, field_name, field_schema=models.PayloadSchemaType.INTEGER,
         )
+
+
+# Tells whether anything is stored for a repo's code at all.
+def has_chunks(repo_id: int) -> bool:
+    points, _ = _get_client().scroll(
+        QDRANT_COLLECTION,
+        scroll_filter=_match_all(repo_id=repo_id, type=TYPE_CHUNK),
+        limit=1,
+        with_payload=False,
+    )
+    return bool(points)
 
 
 # Swaps a file's stored chunks for new ones. Everything is checked and built

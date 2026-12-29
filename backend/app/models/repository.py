@@ -90,6 +90,8 @@ class Repository(Base):
     analyzed_files_count: Mapped[int] = mapped_column(default=0)
     failed_files_count: Mapped[int] = mapped_column(default=0)
     skipped_files_count: Mapped[int] = mapped_column(default=0)
+    # Files whose code chunks are up to date in Qdrant, i.e. searchable.
+    embedded_file_count: Mapped[int] = mapped_column(default=0)
 
     # --- Repo-level summary (Phase 4 - generated once file analysis completes) ---
     repo_summary: Mapped[str | None] = mapped_column(Text, nullable=True)

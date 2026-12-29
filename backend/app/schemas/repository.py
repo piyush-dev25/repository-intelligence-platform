@@ -59,6 +59,7 @@ class RepositoryStatusOut(BaseModel):
     analyzed_files_count: int
     failed_files_count: int
     skipped_files_count: int
+    embedded_file_count: int
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models.file_knowledge import FileKnowledge
@@ -53,6 +53,27 @@ def update_knowledge_summary(db: Session, knowledge: FileKnowledge, summary: str
     knowledge.summary = summary
     db.commit()
     return knowledge
+
+
+# Saves which version of a file is stored in Qdrant. None means "not stored",
+# so the next analysis stores it again.
+def update_knowledge_embedded_key(db: Session, knowledge: FileKnowledge, embedded_key: str | None) -> FileKnowledge:
+    knowledge.embedded_key = embedded_key
+    db.commit()
+    return knowledge
+
+
+# Marks every file of a repo as "not stored in Qdrant", in one UPDATE.
+def clear_embedded_keys(db: Session, repository_id: int) -> None:
+    file_ids = select(RepositoryFile.id).where(RepositoryFile.repository_id == repository_id)
+    statement = (
+        update(FileKnowledge)
+        .where(FileKnowledge.repository_file_id.in_(file_ids), FileKnowledge.embedded_key.is_not(None))
+        .values(embedded_key=None)
+    )
+    db.execute(statement)
+    db.commit()
+
 
 # Gets every FileKnowledge row for a repo, by joining through
 # RepositoryFile (FileKnowledge has no direct repository_id of its own).

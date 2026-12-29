@@ -20,6 +20,11 @@ MAX_CHUNK_CHARS = 4000
 # because a two-line chunk says too little to be found by a search.
 MIN_CODE_CHUNK_CHARS = 200
 
+# Raise this by one whenever the same file would now give different chunks:
+# after changing the rules here, build_embedding_text(), or the line numbers
+# the extractors report. The next analysis then stores every file again.
+CHUNKER_VERSION = 1
+
 JS_LANGUAGES = {"javascript", "typescript", "tsx"}
 # Languages whose entities decide the chunks. HTML/CSS are cut by lines only.
 ENTITY_LANGUAGES = {"python"} | JS_LANGUAGES

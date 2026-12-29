@@ -1,5 +1,6 @@
 import pytest
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from app.data_access import vector_data_access as store
 from app.services.embeddings.chunker import CodeChunk
@@ -65,6 +66,24 @@ def test_wrong_vector_size_gives_a_clear_error_and_deletes_nothing(client, monke
     with pytest.raises(RuntimeError, match=f"'{COLLECTION}' has vector size 4.*is 8"):
         store.ensure_collection()
     assert len(payloads(client)) == 2
+
+
+def test_unreachable_qdrant_gives_a_clear_error(client, monkeypatch):
+    def refuse(name):
+        raise ResponseHandlingException(ConnectionRefusedError("[WinError 10061]"))
+
+    monkeypatch.setattr(client, "collection_exists", refuse)
+    with pytest.raises(RuntimeError, match="Can't reach Qdrant at .* Is Docker running"):
+        store.ensure_collection()
+
+
+def test_has_chunks_looks_at_one_repo_and_ignores_summaries(client):
+    save(1, 10, 2)
+    client.upsert(COLLECTION, [models.PointStruct(
+        id=1, vector=[1.0, 0.0, 0.0, 0.0], payload={"repo_id": 2, "file_id": 20, "type": "summary"},
+    )])
+    assert store.has_chunks(1) is True
+    assert store.has_chunks(2) is False
 
 
 # -------------------------------------------------------------- replacing

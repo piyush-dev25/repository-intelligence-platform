@@ -46,11 +46,11 @@ def index(tmp_path, monkeypatch):
 def test_bad_files_are_reported_and_the_rest_are_indexed(index, capsys):
     stored = index({"gone.css": None, "latin.css": b"a { content: '\xe9' }", "ok.css": b"a { color: red }"})
 
-    assert list(stored) == [3]
+    assert list(stored) == [2, 3]
+    assert stored[2][0][0].text == "a { content: '\ufffd' }"  # not UTF-8, but still searchable
     output = capsys.readouterr().out
     assert "Skipped gone.css" in output
-    assert "Skipped latin.css" in output
-    assert "Indexed 1 files, 1 chunks" in output
+    assert "Indexed 2 files, 2 chunks" in output
 
 
 def test_windows_line_endings_are_kept_and_only_the_embedding_has_the_header(index):

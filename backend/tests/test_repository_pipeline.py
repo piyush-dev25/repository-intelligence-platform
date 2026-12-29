@@ -5,6 +5,7 @@ from fastapi import HTTPException
 
 from app.models.repository import RepositoryStatus
 from app.services import repository_service
+from app.services.embeddings.embedding_service import EmbeddingNotConfiguredError
 
 
 # Stand-in for a real SQLAlchemy session - just records whether the
@@ -93,6 +94,18 @@ def test_pipeline_analysis_failure_names_the_stage(fake_pipeline, monkeypatch):
     repository_service.run_repository_pipeline(1, run_scan=True, run_analyze=True)
 
     assert fake_pipeline.repo.error_message == "Analysis failed: LLM down"
+
+
+def test_missing_cloudflare_key_marks_repo_failed(fake_pipeline, monkeypatch):
+    def no_key(db, repo):
+        raise EmbeddingNotConfiguredError("CLOUDFLARE_API_TOKEN must be set in backend/.env.")
+
+    monkeypatch.setattr(repository_service, "analyze_repository", no_key)
+
+    repository_service.run_repository_pipeline(1, run_scan=False, run_analyze=True)
+
+    assert fake_pipeline.repo.status == RepositoryStatus.FAILED
+    assert fake_pipeline.repo.error_message == "Analysis failed: CLOUDFLARE_API_TOKEN must be set in backend/.env."
 
 
 def test_pipeline_missing_repo_does_nothing(fake_pipeline, monkeypatch):

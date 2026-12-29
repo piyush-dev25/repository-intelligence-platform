@@ -7,24 +7,24 @@ Run from backend/:
 import argparse
 import sys
 import time
-from pathlib import Path
 
 from app.data_access import vector_data_access
 from app.data_access.file_knowledge_data_access import get_knowledge_with_files_by_repository
 from app.data_access.repository_data_access import get_repository_by_id
 from app.db import base  # noqa: F401 - imported for side effect (registers all models)
 from app.db.database import SessionLocal
-from app.services.embeddings.chunker import build_embedding_text, chunk_file
 from app.services.embeddings.embedding_service import (
     EmbeddingDailyLimitReached,
     EmbeddingNotConfiguredError,
     embedding_service,
 )
+from app.services.embeddings.index_service import index_file
 
 PREVIEW_LINES = 3
 
 
-# Chunks, embeds and stores every analyzed file of a repo. A problem with one
+# Stores every analyzed file of a repo again, even files that are up to date.
+# Analysis does this by itself; this is for experiments. A problem with one
 # file is printed and the rest continue; setup and quota errors aren't about
 # one file, so they stop the run.
 def index_repository(repo_id: int) -> None:
@@ -41,18 +41,12 @@ def index_repository(repo_id: int) -> None:
         file_count = chunk_count = failed_count = 0
         for repository_file, knowledge in rows:
             try:
-                # Decoded from bytes on purpose: read_text() rewrites line
-                # endings, which can shift the line numbers.
-                source_text = (Path(repository.storage_path) / repository_file.path).read_bytes().decode("utf-8")
-                chunks = chunk_file(repository_file.path, knowledge.language, source_text, knowledge.entities)
-                vectors = embedding_service.embed_documents([build_embedding_text(chunk) for chunk in chunks])
-            except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+                chunk_count += index_file(repository, repository_file, knowledge)
+            except (OSError, RuntimeError) as exc:
                 print(f"Skipped {repository_file.path}: {exc}")
                 failed_count += 1
                 continue
-            vector_data_access.replace_file_chunks(repo_id, repository_file.id, chunks, vectors)
             file_count += 1
-            chunk_count += len(chunks)
 
     seconds = time.perf_counter() - started
     print(f"Indexed {file_count} files, {chunk_count} chunks in {seconds:.1f} s. Skipped {failed_count} files.")
@@ -90,7 +84,7 @@ def main() -> None:
             index_repository(args.repo_id)
         else:
             search_repository(args.repo_id, args.question)
-    except (EmbeddingNotConfiguredError, EmbeddingDailyLimitReached) as exc:
+    except (EmbeddingNotConfiguredError, EmbeddingDailyLimitReached, RuntimeError) as exc:
         sys.exit(f"Stopped: {exc}")
 
 

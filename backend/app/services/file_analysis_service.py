@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models.repository import Repository, RepositoryFile, RepositoryStatus
 from app.models.file_knowledge import FileKnowledge
+from app.services.embeddings.index_service import EmbeddingPassResult, embed_repository
 from app.services.extractors.registry import get_extractor
 from app.services.graph.graph_service import build_dependency_graph
 from app.services.llm_service import llm_service, DailyLimitReached, LLMNotConfiguredError
@@ -104,8 +105,8 @@ def extract_file_structure(
     return create_knowledge(db, new_knowledge)
 
 
-# Running tally for one analysis run, shared by both passes so the
-# progress counts can be written to the repo after every file.
+# Running tally for one analysis run, shared by the structure and summary
+# passes so the progress counts can be written to the repo after every file.
 @dataclass
 class _AnalysisProgress:
     # (file, knowledge) pairs whose structure pass succeeded this run.
@@ -158,7 +159,7 @@ def _run_structure_pass(
             progress.failed_ids.add(repository_file.id)
 
 
-# Pass 3 (LLM): summarizes only files whose summary is still empty - new
+# Pass 4 (LLM): summarizes only files whose summary is still empty - new
 # files, changed files, or ones a previous run didn't get to. Each summary
 # is saved right away. A per-file error leaves that summary empty so the
 # next run retries it. Quota and setup errors are NOT per-file problems,
@@ -189,32 +190,40 @@ def _run_summary_pass(
         _write_progress(db, repository, progress)
 
 
-# Stops analysis cleanly when the daily LLM quota runs out: saves the
-# counts, marks the repo PAUSED with a readable message, and returns
+# Ends analysis cleanly when a daily quota (embeddings, LLM or both) ran out:
+# saves the counts, marks the repo PAUSED with a readable message, and returns
 # normally - so the background runner doesn't treat it as a failure.
-# Re-running analysis later picks up only the files still missing a summary.
+# Re-running analysis later picks up only the work that is still missing.
 def _pause_for_daily_limit(
     db: Session,
     repository: Repository,
     progress: _AnalysisProgress,
+    embedding: EmbeddingPassResult,
+    llm_limit_reached: bool,
     summary_pass_finished: bool,
 ) -> None:
     _write_progress(db, repository, progress)
 
-    # New file summaries arrived, but the repo summary wasn't redone - the
-    # old one is stale. Clearing it makes the next run regenerate it.
-    if progress.new_summaries_count > 0:
-        update_repository_summary(db, repository, None)
-
-    counts_text = f"{progress.analyzed_count} of {progress.supported_count} files summarized"
-    if summary_pass_finished:
-        message = (
-            f"Daily LLM quota reached before the repository summary was generated "
-            f"({counts_text}). Run analysis again later to continue."
+    reasons = []
+    if embedding.daily_limit_reached:
+        reasons.append(
+            f"Daily embedding quota reached: {embedding.embedded_count} of "
+            f"{progress.supported_count} files searchable."
         )
-    else:
-        message = f"Daily LLM quota reached: {counts_text}. Run analysis again later to continue."
 
+    if llm_limit_reached:
+        # New file summaries arrived, but the repo summary wasn't redone - the
+        # old one is stale. Clearing it makes the next run regenerate it.
+        if progress.new_summaries_count > 0:
+            update_repository_summary(db, repository, None)
+
+        counts_text = f"{progress.analyzed_count} of {progress.supported_count} files summarized"
+        if summary_pass_finished:
+            reasons.append(f"Daily LLM quota reached before the repository summary was generated ({counts_text}).")
+        else:
+            reasons.append(f"Daily LLM quota reached: {counts_text}.")
+
+    message = " ".join(reasons) + " Run analysis again later to continue."
     print(message)
     update_repository_status(db, repository, RepositoryStatus.PAUSED, message)
 
@@ -222,9 +231,10 @@ def _pause_for_daily_limit(
 # Runs the full analysis for a repo, in passes:
 #   1. structure (Tree-sitter, no LLM) for every supported file
 #   2. dependency graph (no LLM) - resolves imports into stored edges
-#   3. LLM summaries for files missing one, then the repo-level summary
-# Ends ANALYZED, or PAUSED if the daily LLM quota runs out. Any other
-# unexpected error propagates to the background runner, which marks FAILED.
+#   3. code-chunk embeddings (no LLM) - makes the code searchable
+#   4. LLM summaries for files missing one, then the repo-level summary
+# Ends ANALYZED, or PAUSED if a daily quota (embeddings or LLM) runs out. Any
+# other unexpected error propagates to the background runner, which marks FAILED.
 def analyze_repository(db: Session, repository: Repository) -> dict:
     update_repository_status(db, repository, RepositoryStatus.ANALYZING)
 
@@ -239,8 +249,13 @@ def analyze_repository(db: Session, repository: Repository) -> dict:
     # Only needs the structure saved above, never the LLM quota.
     build_dependency_graph(db, repository, files)
 
-    # --- Pass 3: LLM summaries, then the repo-level summary ---
+    # --- Pass 3: code-chunk embeddings (no LLM) ---
+    # Has its own quota. Running out of it doesn't stop the summaries.
+    embedding = embed_repository(db, repository, progress.processed)
+
+    # --- Pass 4: LLM summaries, then the repo-level summary ---
     summary_pass_finished = False
+    llm_limit_reached = False
     try:
         _run_summary_pass(db, repository, progress)
         summary_pass_finished = True
@@ -252,7 +267,12 @@ def analyze_repository(db: Session, repository: Repository) -> dict:
         if progress.new_summaries_count > 0 or repository.repo_summary is None:
             generate_repository_summary(db, repository)
     except DailyLimitReached:
-        _pause_for_daily_limit(db, repository, progress, summary_pass_finished)
+        llm_limit_reached = True
+
+    if embedding.daily_limit_reached or llm_limit_reached:
+        _pause_for_daily_limit(
+            db, repository, progress, embedding, llm_limit_reached, summary_pass_finished,
+        )
         return _analysis_result(progress, daily_limit_reached=True)
 
     _write_progress(db, repository, progress)
