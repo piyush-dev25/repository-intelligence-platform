@@ -1,10 +1,8 @@
 """Turns text into vectors using Cloudflare Workers AI.
 
-Everything specific to the provider (URL, request shape, error codes, the
-question instruction) lives in this one file, so it can be swapped.
+The request shape, the question instruction and the vector checks live here.
+Sending, retrying and error handling are shared: see cloudflare_client.py.
 """
-import time
-
 import httpx
 
 from app.core.config import (
@@ -13,19 +11,12 @@ from app.core.config import (
     EMBEDDING_DIMENSIONS,
     EMBEDDING_MODEL,
 )
+from app.services.cloudflare_client import CloudflareClient
 
 # How many texts go into one request.
 BATCH_SIZE = 32
 
-# How often a temporary failure is tried again, after the first attempt.
-MAX_RETRIES = 3
-
 REQUEST_TIMEOUT_SECONDS = 60
-
-# Cloudflare's codes for "today's free quota is used up". They arrive with
-# status 429, just like a short-lived rate limit, so the code tells them apart.
-DAILY_LIMIT_CODES = {"4006", "3036"}
-DAILY_LIMIT_TEXT = "daily free allocation"
 
 # Qwen3 was trained to see an instruction in front of questions, but not in
 # front of the documents being searched.
@@ -34,8 +25,8 @@ QUERY_INSTRUCTION = "Given a question about a codebase, retrieve the code that a
 
 class EmbeddingNotConfiguredError(Exception):
     """Raised when embeddings can't be used at all - missing or rejected
-    credentials. A setup problem: callers should stop, not go on to the
-    next file."""
+    credentials, or a model that isn't available. A setup problem: callers
+    should stop, not go on to the next file."""
     pass
 
 
@@ -49,20 +40,22 @@ class EmbeddingService:
     # Doesn't touch the credentials yet - so the app and tests can start
     # without them. `transport` lets tests replace the network with a fake.
     def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
-        self.client: httpx.Client | None = None
+        self.client: CloudflareClient | None = None
         self.transport = transport
 
-    # Creates the HTTP client on first use and reuses it after that.
+    # Creates the Cloudflare client on first use and reuses it after that.
     # Raises a clear setup error if the credentials are missing.
-    def _get_client(self) -> httpx.Client:
+    def _get_client(self) -> CloudflareClient:
         if self.client is None:
-            if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
-                raise EmbeddingNotConfiguredError(
-                    "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must both be set in backend/.env."
-                )
-            self.client = httpx.Client(
-                headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
-                timeout=REQUEST_TIMEOUT_SECONDS,
+            self.client = CloudflareClient(
+                name="embedding",
+                model=EMBEDDING_MODEL,
+                model_setting="EMBEDDING_MODEL",
+                account_id=CLOUDFLARE_ACCOUNT_ID,
+                api_token=CLOUDFLARE_API_TOKEN,
+                not_configured_error=EmbeddingNotConfiguredError,
+                daily_limit_error=EmbeddingDailyLimitReached,
+                timeout_seconds=REQUEST_TIMEOUT_SECONDS,
                 transport=self.transport,
             )
         return self.client
@@ -79,73 +72,10 @@ class EmbeddingService:
     def embed_query(self, question: str) -> list[float]:
         return self._embed_batch([f"Instruct: {QUERY_INSTRUCTION}\nQuery:{question}"])[0]
 
-    # Sends one batch. Temporary failures (rate limit, server error, timeout,
-    # dropped connection) are retried with growing waits; all others are
-    # raised right away, because trying again wouldn't help.
+    # Sends one batch and returns its checked vectors.
     def _embed_batch(self, texts: list[str]) -> list[list[float]]:
-        client = self._get_client()
-        url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1/embeddings"
-
-        for attempt in range(MAX_RETRIES + 1):
-            if attempt > 0:
-                time.sleep(2 ** (attempt - 1))
-            try:
-                response = client.post(url, json={"model": EMBEDDING_MODEL, "input": texts})
-            except httpx.TransportError as exc:  # includes every kind of timeout
-                problem = type(exc).__name__
-                continue
-
-            if response.status_code == 200:
-                return _read_vectors(response, expected_count=len(texts))
-
-            problem = _describe_error(response)
-            if _is_daily_limit(response):
-                raise EmbeddingDailyLimitReached(f"Daily embedding quota reached ({problem})")
-            if response.status_code in (401, 403):
-                raise EmbeddingNotConfiguredError(
-                    f"Cloudflare rejected the credentials ({problem}). Check CLOUDFLARE_ACCOUNT_ID "
-                    f"and CLOUDFLARE_API_TOKEN in backend/.env."
-                )
-            # 408 is Cloudflare's own "request timeout".
-            if response.status_code not in (408, 429) and response.status_code < 500:
-                raise RuntimeError(f"Embedding request failed: {problem}")
-
-        raise RuntimeError(f"Embedding request failed after {MAX_RETRIES + 1} attempts: {problem}")
-
-
-# Pulls (code, message) pairs out of an error response. Handles Cloudflare's
-# own shape {"errors": [...]} and OpenAI's {"error": {...}}. Returns an empty
-# list if the body is something else, e.g. an HTML error page.
-def _read_errors(response: httpx.Response) -> list[tuple[str, str]]:
-    try:
-        body = response.json()
-    except ValueError:
-        return []
-    if not isinstance(body, dict):
-        return []
-    errors = body.get("errors") or body.get("error") or []
-    if not isinstance(errors, list):
-        errors = [errors]
-    return [
-        (str(error.get("code", "")), str(error.get("message", "")))
-        if isinstance(error, dict) else ("", str(error))
-        for error in errors
-    ]
-
-
-# Tells "today's quota is used up" apart from every other error.
-def _is_daily_limit(response: httpx.Response) -> bool:
-    return any(
-        code in DAILY_LIMIT_CODES or DAILY_LIMIT_TEXT in message.lower()
-        for code, message in _read_errors(response)
-    ) or DAILY_LIMIT_TEXT in response.text.lower()
-
-
-# One readable line about a failed response. Built only from what Cloudflare
-# sent back - never from the request, which holds the token.
-def _describe_error(response: httpx.Response) -> str:
-    details = "; ".join(f"{code} {message}".strip() for code, message in _read_errors(response))
-    return f"HTTP {response.status_code}: {details}" if details else f"HTTP {response.status_code}"
+        response = self._get_client().post("embeddings", {"input": texts})
+        return _read_vectors(response, expected_count=len(texts))
 
 
 # Reads the vectors from a successful response and checks them, so a wrong

@@ -21,11 +21,14 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 # Which Groq model to use - kept configurable so switching models
 # doesn't require touching code.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
-# Cloudflare Workers AI - the provider that turns text into vectors.
+# Cloudflare Workers AI - turns text into vectors and writes the summaries.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
+
+# Which model writes the file and repo summaries.
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "@cf/google/gemma-4-26b-a4b-it")
 
 # Which embedding model to use, and how many numbers each of its vectors has.
 # Changing either means every repo must be embedded again.

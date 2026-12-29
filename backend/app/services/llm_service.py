@@ -1,9 +1,23 @@
 import time
 
+import httpx
 from groq import Groq
 from groq import RateLimitError, APIError, AuthenticationError
 
-from app.core.config import GROQ_API_KEY, GROQ_MODEL
+from app.core.config import (
+    CLOUDFLARE_ACCOUNT_ID,
+    CLOUDFLARE_API_TOKEN,
+    GROQ_API_KEY,
+    GROQ_MODEL,
+    SUMMARY_MODEL,
+)
+from app.services.cloudflare_client import CloudflareClient
+
+# Longest answer a summary may have, in tokens (roughly 3/4 of a word each).
+SUMMARY_MAX_TOKENS = 1000
+
+# Writing takes the model longer than embedding does.
+SUMMARY_TIMEOUT_SECONDS = 120
 
 
 class DailyLimitReached(Exception):
@@ -59,4 +73,52 @@ class LLMService:
                 raise RuntimeError(f"LLM request failed: {exc}") from exc
 
 
+# Writes the summaries, using Cloudflare. Same generate() as LLMService, so
+# callers don't need to know which provider is behind it.
+class CloudflareLLMService:
+    # Doesn't touch the credentials yet - so the app and tests can start
+    # without them. `transport` lets tests replace the network with a fake.
+    def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
+        self.client: CloudflareClient | None = None
+        self.transport = transport
+
+    # Creates the Cloudflare client on first use and reuses it after that.
+    # Raises a clear setup error if the credentials are missing.
+    def _get_client(self) -> CloudflareClient:
+        if self.client is None:
+            self.client = CloudflareClient(
+                name="summary",
+                model=SUMMARY_MODEL,
+                model_setting="SUMMARY_MODEL",
+                account_id=CLOUDFLARE_ACCOUNT_ID,
+                api_token=CLOUDFLARE_API_TOKEN,
+                not_configured_error=LLMNotConfiguredError,
+                daily_limit_error=DailyLimitReached,
+                timeout_seconds=SUMMARY_TIMEOUT_SECONDS,
+                transport=self.transport,
+            )
+        return self.client
+
+    # Sends one prompt and returns the answer. "Thinking" is turned off: it
+    # costs quota and isn't needed for a short summary. An empty answer is an
+    # error, so it can never be saved as if it were a summary.
+    def generate(self, prompt: str) -> str:
+        response = self._get_client().post("chat/completions", {
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": SUMMARY_MAX_TOKENS,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        try:
+            answer = response.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("Summary response had an unexpected format.") from exc
+        if not isinstance(answer, str) or not answer.strip():
+            raise RuntimeError("The summary model returned an empty answer.")
+        return answer.strip()
+
+
+# Groq: reserved for the chat.
 llm_service = LLMService()
+
+# Cloudflare: writes every file and repo summary.
+summary_llm = CloudflareLLMService()

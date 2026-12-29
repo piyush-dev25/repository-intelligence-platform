@@ -3,6 +3,7 @@ import json
 import httpx
 import pytest
 
+from app.services import cloudflare_client
 from app.services.embeddings import embedding_service as module
 from app.services.embeddings.embedding_service import (
     EmbeddingDailyLimitReached,
@@ -22,7 +23,7 @@ def waits(monkeypatch):
     monkeypatch.setattr(module, "CLOUDFLARE_ACCOUNT_ID", "account-1")
     monkeypatch.setattr(module, "CLOUDFLARE_API_TOKEN", TOKEN)
     monkeypatch.setattr(module, "EMBEDDING_DIMENSIONS", SIZE)
-    monkeypatch.setattr(module.time, "sleep", recorded.append)
+    monkeypatch.setattr(cloudflare_client.time, "sleep", recorded.append)
     return recorded
 
 
@@ -168,8 +169,8 @@ def test_success_after_a_retry():
 
 @pytest.mark.parametrize("status", [400, 404, 413])
 def test_other_errors_fail_at_once_with_cloudflares_message(status):
-    fake = FakeCloudflare(error_reply(status, 5007, "No such model"))
-    with pytest.raises(RuntimeError, match="5007 No such model"):
+    fake = FakeCloudflare(error_reply(status, 5004, "Invalid data"))
+    with pytest.raises(RuntimeError, match="5004 Invalid data"):
         fake.service.embed_documents(["1"])
     assert len(fake.requests) == 1
 

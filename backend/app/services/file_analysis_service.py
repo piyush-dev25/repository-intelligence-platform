@@ -1,8 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import time
-
 from sqlalchemy.orm import Session
 
 from app.models.repository import Repository, RepositoryFile, RepositoryStatus
@@ -10,7 +8,7 @@ from app.models.file_knowledge import FileKnowledge
 from app.services.embeddings.index_service import EmbeddingPassResult, embed_repository
 from app.services.extractors.registry import get_extractor
 from app.services.graph.graph_service import build_dependency_graph
-from app.services.llm_service import llm_service, DailyLimitReached, LLMNotConfiguredError
+from app.services.llm_service import summary_llm, DailyLimitReached, LLMNotConfiguredError
 from app.data_access.file_knowledge_data_access import (
     create_knowledge,
     get_knowledge_by_file,
@@ -31,7 +29,10 @@ NO_SUMMARY_AVAILABLE = "No summary available yet."
 
 CHUNK_SIZE_CHARS = 8000
 MAX_CHUNKS = 4
-CHUNK_CALL_DELAY_SECONDS = 20
+
+# This many files failing one after another means the service is probably
+# down, so trying the rest would only waste time.
+MAX_SUMMARY_FAILURES_IN_A_ROW = 3
 
 def _summarize_file(file_path: str, source_code: bytes) -> str:
     text = source_code.decode("utf-8", errors="ignore")
@@ -41,7 +42,7 @@ def _summarize_file(file_path: str, source_code: bytes) -> str:
             f"Explain in plain English what this file does, in 2-3 sentences. "
             f"File: {file_path}\n\n{text}"
         )
-        return llm_service.generate(prompt)
+        return summary_llm.generate(prompt)
 
     chunks = [text[i:i + CHUNK_SIZE_CHARS] for i in range(0, len(text), CHUNK_SIZE_CHARS)][:MAX_CHUNKS]
 
@@ -52,9 +53,7 @@ def _summarize_file(file_path: str, source_code: bytes) -> str:
             f"(it continues beyond what's shown here). Briefly describe "
             f"what this part does, in 1-2 sentences.\n\nFile: {file_path}\n\n{chunk}"
         )
-        partial_summaries.append(llm_service.generate(chunk_prompt))
-        if index < len(chunks) - 1:
-            time.sleep(CHUNK_CALL_DELAY_SECONDS)
+        partial_summaries.append(summary_llm.generate(chunk_prompt))
 
     combine_prompt = (
         "Here are summaries of different parts of the same file. Combine "
@@ -62,7 +61,7 @@ def _summarize_file(file_path: str, source_code: bytes) -> str:
         f"does as a whole.\n\nFile: {file_path}\n\n"
         + "\n\n".join(f"- {s}" for s in partial_summaries)
     )
-    return llm_service.generate(combine_prompt)
+    return summary_llm.generate(combine_prompt)
 
 
 # Extracts one file's structure (language, entities, imports) with
@@ -163,31 +162,49 @@ def _run_structure_pass(
 # files, changed files, or ones a previous run didn't get to. Each summary
 # is saved right away. A per-file error leaves that summary empty so the
 # next run retries it. Quota and setup errors are NOT per-file problems,
-# so they're re-raised to stop the whole pass.
+# so they're re-raised to stop the whole pass. Returns False if the pass gave
+# up because several files in a row failed, True if it tried every file.
 def _run_summary_pass(
     db: Session,
     repository: Repository,
     progress: _AnalysisProgress,
-) -> None:
+) -> bool:
     pending = [
         (repository_file, knowledge)
         for repository_file, knowledge in progress.processed
         if knowledge.summary is None
     ]
 
+    failures_in_a_row = 0
     for repository_file, knowledge in pending:
         try:
             source_code = (Path(repository.storage_path) / repository_file.path).read_bytes()
             summary = _summarize_file(repository_file.path, source_code)
             update_knowledge_summary(db, knowledge, summary)
             progress.new_summaries_count += 1
+            failures_in_a_row = 0
         except (DailyLimitReached, LLMNotConfiguredError):
             raise
         except Exception as e:
             print(f"Failed to summarize {repository_file.path}: {e}")
             progress.failed_ids.add(repository_file.id)
+            failures_in_a_row += 1
 
         _write_progress(db, repository, progress)
+
+        if failures_in_a_row == MAX_SUMMARY_FAILURES_IN_A_ROW:
+            print(f"Summary pass stopped: {MAX_SUMMARY_FAILURES_IN_A_ROW} files in a row failed.")
+            return False
+
+    return True
+
+
+# Clears the repo summary if new file summaries arrived in this run but the
+# repo summary couldn't be redone: the old one is stale now, and an empty one
+# makes the next run write a new one.
+def _clear_stale_repo_summary(db: Session, repository: Repository, progress: _AnalysisProgress) -> None:
+    if progress.new_summaries_count > 0:
+        update_repository_summary(db, repository, None)
 
 
 # Ends analysis cleanly when a daily quota (embeddings, LLM or both) ran out:
@@ -212,10 +229,7 @@ def _pause_for_daily_limit(
         )
 
     if llm_limit_reached:
-        # New file summaries arrived, but the repo summary wasn't redone - the
-        # old one is stale. Clearing it makes the next run regenerate it.
-        if progress.new_summaries_count > 0:
-            update_repository_summary(db, repository, None)
+        _clear_stale_repo_summary(db, repository, progress)
 
         counts_text = f"{progress.analyzed_count} of {progress.supported_count} files summarized"
         if summary_pass_finished:
@@ -257,14 +271,17 @@ def analyze_repository(db: Session, repository: Repository) -> dict:
     summary_pass_finished = False
     llm_limit_reached = False
     try:
-        _run_summary_pass(db, repository, progress)
-        summary_pass_finished = True
+        summary_pass_finished = _run_summary_pass(db, repository, progress)
 
+        # If the pass gave up, the service is probably down. Asking it for the
+        # repo summary would fail too, and that would mark the repo FAILED.
+        if not summary_pass_finished:
+            _clear_stale_repo_summary(db, repository, progress)
         # Only regenerate the repo-level summary if something actually
         # changed this run - avoids a wasted LLM call when every file
         # already had a summary (e.g. a re-scan with nothing new). Uses
         # whatever file summaries exist, even if some files failed.
-        if progress.new_summaries_count > 0 or repository.repo_summary is None:
+        elif progress.new_summaries_count > 0 or repository.repo_summary is None:
             generate_repository_summary(db, repository)
     except DailyLimitReached:
         llm_limit_reached = True
@@ -311,5 +328,5 @@ def generate_repository_summary(db: Session, repository: Repository) -> Reposito
         return update_repository_summary(db, repository, NO_SUMMARY_AVAILABLE)
 
     prompt = _build_repo_summary_prompt(file_summaries)
-    repo_summary = llm_service.generate(prompt)
+    repo_summary = summary_llm.generate(prompt)
     return update_repository_summary(db, repository, repo_summary)

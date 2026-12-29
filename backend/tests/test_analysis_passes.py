@@ -12,6 +12,9 @@ from app.services.graph import graph_service
 from app.services import llm_service as llm_module
 from app.services.llm_service import DailyLimitReached, LLMNotConfiguredError, LLMService
 
+# The make_repo fixture replaces this function; one test needs the real one.
+REAL_SUMMARIZE_FILE = analysis._summarize_file
+
 
 # Stand-in extractor: every supported file gets the same simple structure.
 # Files containing "BROKEN" make it raise, to simulate a parse failure.
@@ -275,6 +278,67 @@ def test_llm_not_configured_propagates(make_repo):
     # Structure was saved before the LLM was ever needed.
     assert set(store.knowledge) == {1, 2}
     assert RepositoryStatus.ANALYZED not in [status for status, _ in store.statuses]
+
+
+def test_empty_answer_is_not_saved(make_repo, monkeypatch):
+    build, store = make_repo
+    repository, _ = build({"a.py": "1"}, ScriptedLLM(), repo_summary="old")
+    empty = httpx.Response(200, json={"choices": [{"message": {"content": "  "}}]})
+    llm = llm_module.CloudflareLLMService(transport=httpx.MockTransport(lambda request: empty))
+    monkeypatch.setattr(llm_module, "CLOUDFLARE_ACCOUNT_ID", "account")
+    monkeypatch.setattr(llm_module, "CLOUDFLARE_API_TOKEN", "token")
+    monkeypatch.setattr(analysis, "summary_llm", llm)
+    monkeypatch.setattr(analysis, "_summarize_file", REAL_SUMMARIZE_FILE)
+
+    result = analysis.analyze_repository(None, repository)
+
+    assert store.knowledge[1].summary is None
+    assert (result["analyzed_count"], result["failed_count"]) == (0, 1)
+
+
+# ----------------------------------------------- several failures in a row
+
+def test_three_failures_in_a_row_stop_the_summary_pass(make_repo, monkeypatch):
+    build, store = make_repo
+    llm = ScriptedLLM(fail_on={"b.py", "c.py", "d.py"})
+    repository, _ = build({f"{name}.py": name for name in "abcde"}, llm, repo_summary="old")
+
+    result = analysis.analyze_repository(None, repository)
+
+    assert llm.calls == ["a.py", "b.py", "c.py", "d.py"]  # e.py was never tried
+    assert (result["analyzed_count"], result["failed_count"]) == (1, 3)
+    assert store.statuses[-1] == (RepositoryStatus.ANALYZED, None)
+    # The repo summary isn't asked for, and the old one is stale now.
+    assert store.repo_summary_calls == 0
+    assert repository.repo_summary is None
+
+    # The next run retries the files and writes the repo summary.
+    llm = ScriptedLLM()
+    monkeypatch.setattr(analysis, "_summarize_file", lambda path, code: llm(path))
+    result = analysis.analyze_repository(None, repository)
+    assert llm.calls == ["b.py", "c.py", "d.py", "e.py"]
+    assert (result["analyzed_count"], result["failed_count"]) == (5, 0)
+    assert repository.repo_summary == "repo summary"
+
+
+def test_stopping_without_new_summaries_keeps_the_repo_summary(make_repo):
+    build, store = make_repo
+    repository, _ = build({f"{name}.py": name for name in "abc"}, ScriptedLLM(fail_on={"a.py", "b.py", "c.py"}),
+                          repo_summary="old")
+    analysis.analyze_repository(None, repository)
+    assert repository.repo_summary == "old"
+
+
+def test_a_success_resets_the_failure_count(make_repo):
+    build, store = make_repo
+    llm = ScriptedLLM(fail_on={"a.py", "b.py", "d.py", "e.py"})
+    repository, _ = build({f"{name}.py": name for name in "abcdef"}, llm)
+
+    result = analysis.analyze_repository(None, repository)
+
+    assert len(llm.calls) == 6
+    assert (result["analyzed_count"], result["failed_count"]) == (2, 4)
+    assert store.repo_summary_calls == 1
 
 
 # --------------------------------------------------------- embedding pass

@@ -13,7 +13,7 @@ do not decide it yourself.
 
 ## Stack
 - Backend: FastAPI (Python), sync SQLAlchemy 2.0, Alembic, PostgreSQL, Qdrant
-- LLM: Groq via `app/services/llm_service.py` (all LLM calls go through it)
+- LLM: summaries use Cloudflare, chat uses Groq; all LLM calls go through `app/services/llm_service.py`
 - Parsing: Tree-sitter, one extractor per language in `app/services/extractors/`
 - Frontend: Next.js + TypeScript + Tailwind (+ shadcn/ui), React Flow for the graph
 - Infra: Docker Compose (Postgres + Qdrant)
