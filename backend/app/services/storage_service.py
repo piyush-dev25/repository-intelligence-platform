@@ -2,6 +2,7 @@ from pathlib import Path
 import shutil
 import zipfile
 import subprocess
+import tempfile
 
 import os
 import stat
@@ -19,19 +20,29 @@ def _force_delete_readonly(func, path, exc):
     func(path)
 
 
+# Replaces a repo's files with the contents of an uploaded zip. The zip is
+# saved outside the repo folder and checked first, so a broken upload leaves
+# the existing files alone. The temporary folder is removed in every case.
 def save_and_unzip_repository(repository_id: int, file: UploadFile) -> str:
     # Each repo gets its own folder, named after its id.
     repo_folder = Path(REPO_STORAGE_DIR) / str(repository_id)
-    repo_folder.mkdir(parents=True, exist_ok=True)
 
-    zip_path = repo_folder / "repository.zip"
-    with open(zip_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    with tempfile.TemporaryDirectory() as temp_folder:
+        zip_path = Path(temp_folder) / "repository.zip"
+        with open(zip_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
 
-    with zipfile.ZipFile(zip_path, "r") as zip_ref:
-        zip_ref.extractall(repo_folder)
+        with zipfile.ZipFile(zip_path, "r") as zip_ref:  # raises if it isn't a zip
+            # Reads every file once; also raises for password-protected zips.
+            damaged_file = zip_ref.testzip()
+            if damaged_file is not None:
+                raise zipfile.BadZipFile(f"The zip is damaged (first bad file: {damaged_file}).")
 
-    zip_path.unlink()
+            # Start empty, or files missing from the new zip would stay.
+            if repo_folder.exists():
+                shutil.rmtree(repo_folder, onexc=_force_delete_readonly)
+            repo_folder.mkdir(parents=True)
+            zip_ref.extractall(repo_folder)
 
     # Convert to a plain string with forward slashes, so what's stored
     # in the database is consistent no matter which OS this runs on.

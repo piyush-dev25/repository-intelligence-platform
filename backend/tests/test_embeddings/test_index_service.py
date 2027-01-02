@@ -17,6 +17,7 @@ class World:
         self.folder = folder
         self.repository = SimpleNamespace(id=REPO_ID, storage_path=str(folder), embedded_file_count=0)
         self.rows = []
+        self.unparsed_files = [] # files in Postgres that failed to parse in this run
         self.stored = {}         # file id -> chunks, i.e. what Qdrant holds
         self.sent = []           # paths sent to Cloudflare in the current run
         self.counts = []         # every embedded_file_count written in the current run
@@ -53,6 +54,14 @@ class World:
         assert repo_id == REPO_ID and len(chunks) == len(vectors)
         self.stored[file_id] = chunks
 
+    # All files of the repo, also those without a row in this run.
+    def files_in_postgres(self):
+        return [file for file, _ in self.rows] + self.unparsed_files
+
+    def delete_missing(self, repo_id, existing_file_ids):
+        assert repo_id == REPO_ID
+        self.stored = {file_id: chunks for file_id, chunks in self.stored.items() if file_id in existing_file_ids}
+
     def save_key(self, db, knowledge, embedded_key):
         knowledge.embedded_key = embedded_key
 
@@ -71,6 +80,8 @@ def world(tmp_path, monkeypatch):
     world = World(tmp_path)
     vectors = index_service.vector_data_access
     monkeypatch.setattr(vectors, "ensure_collection", lambda: None)
+    monkeypatch.setattr(vectors, "delete_points_of_missing_files", world.delete_missing)
+    monkeypatch.setattr(index_service, "get_files_by_repository", lambda db, repo_id: world.files_in_postgres())
     monkeypatch.setattr(vectors, "has_chunks", lambda repo_id: any(world.stored.values()))
     monkeypatch.setattr(vectors, "replace_file_chunks", world.replace_file_chunks)
     monkeypatch.setattr(index_service.embedding_service, "embed_documents", world.embed_documents)
@@ -200,6 +211,41 @@ def test_failed_replacement_is_redone_even_if_the_content_changes_back(world):
     world.fail = {}
     world.run()
     assert world.sent == ["a.css"]
+
+
+# --------------------------------------------------------- removed files
+
+def test_chunks_of_removed_files_go_and_unparsed_files_keep_theirs(world):
+    add_files(world, "a", "b", "c")
+    world.run()
+    world.rows.pop(0)                                 # a.css is gone from the repo
+    world.unparsed_files = [world.rows.pop(0)[0]]     # b.css exists, but failed to parse
+
+    assert world.run().embedded_count == 1
+    assert set(world.stored) == {2, 3}
+    assert world.sent == []
+
+
+def test_cleanup_runs_between_ensure_collection_and_has_chunks(world, monkeypatch):
+    add_files(world, "a")
+    order = []
+    vectors = index_service.vector_data_access
+    monkeypatch.setattr(vectors, "ensure_collection", lambda: order.append("ensure"))
+    monkeypatch.setattr(vectors, "delete_points_of_missing_files", lambda repo_id, ids: order.append(("clean", ids)))
+    monkeypatch.setattr(vectors, "has_chunks", lambda repo_id: order.append("has_chunks"))
+
+    world.run()
+    assert order == ["ensure", ("clean", [1]), "has_chunks"]
+
+
+def test_only_leftovers_in_qdrant_count_as_nothing_stored(world):
+    add_files(world, "a")
+    world.run()
+    world.stored = {99: world.stored[1]}  # only a removed file's chunks are left
+
+    world.run()
+    assert world.sent == ["a.css"]
+    assert set(world.stored) == {1}
 
 
 # --------------------------------------------------------------- problems

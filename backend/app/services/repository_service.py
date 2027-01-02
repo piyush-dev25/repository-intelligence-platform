@@ -3,8 +3,10 @@ import traceback
 from fastapi import BackgroundTasks, HTTPException, UploadFile, status as http_status
 from sqlalchemy.orm import Session
 from app.db.database import SessionLocal
+from app.data_access import vector_data_access
 from app.data_access.repository_data_access import (
     create_repository,
+    get_all_repository_ids,
     get_repositories_by_owner,
     get_repository_by_id,
     update_repository_status,
@@ -177,7 +179,8 @@ def ingest_git_repository(
 
     return repo
 
-# Deletes a repo entirely - both its database row and its files on disk.
+# Deletes a repo entirely - its vectors, its files on disk and its database
+# rows.
 # Owner-checked, same as every other repo-specific operation.
 def remove_repository(
     db: Session,
@@ -186,6 +189,16 @@ def remove_repository(
 ) -> None:
     repo = get_repository_for_owner(db, repository_id, owner_id)
     _ensure_not_processing(repo)
+
+    # The user's delete must work even when Qdrant is off. The startup sweep
+    # removes whatever is left behind here.
+    try:
+        vector_data_access.delete_repository_points(repo.id)
+    except Exception as exc:
+        print(
+            f"Warning: could not delete the vectors of repository {repo.id} "
+            f"({type(exc).__name__}: {exc}). They will be removed at the next server start."
+        )
 
     # Delete file records first - the FK from repository_files to
     # repositories means Postgres won't let us delete the repo row
@@ -337,3 +350,21 @@ def reset_interrupted_repositories(db: Session) -> int:
     if reset_count:
         print(f"Startup: marked {reset_count} interrupted repository(ies) as failed.")
     return reset_count
+
+
+# Called once at server startup, after the reset above. Removes the vectors
+# of repos that were deleted while Qdrant was off. Only cleanup, so a Qdrant
+# problem is printed and the server starts anyway.
+def sweep_deleted_repositories(db: Session) -> None:
+    existing_repo_ids = get_all_repository_ids(db)
+    if not existing_repo_ids:
+        # Maybe the app points at an empty database by mistake. Every vector
+        # would look left over then, so don't touch them.
+        print("Startup: no repositories in the database - skipped the vector cleanup.")
+        return
+
+    try:
+        if not vector_data_access.delete_points_of_missing_repositories(existing_repo_ids):
+            print("Startup: no Qdrant collection yet - nothing to clean up.")
+    except Exception as exc:
+        print(f"Startup: skipped the vector cleanup, Qdrant is not available ({type(exc).__name__}: {exc}).")

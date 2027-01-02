@@ -14,6 +14,7 @@ from app.core.config import EMBEDDING_MODEL
 from app.data_access import vector_data_access
 from app.data_access.file_knowledge_data_access import clear_embedded_keys, update_knowledge_embedded_key
 from app.data_access.repository_data_access import update_repository_embedded_count
+from app.data_access.repository_file_data_access import get_files_by_repository
 from app.models.file_knowledge import FileKnowledge
 from app.models.repository import Repository, RepositoryFile
 from app.services.embeddings.chunker import CHUNKER_VERSION, build_embedding_text, chunk_file
@@ -64,6 +65,13 @@ def embed_repository(
     rows: list[tuple[RepositoryFile, FileKnowledge]],
 ) -> EmbeddingPassResult:
     vector_data_access.ensure_collection()
+
+    # Forget files that are gone from the repo. Uses all files in Postgres,
+    # not just `rows`: a file that failed to parse this time still exists.
+    # Must come before has_chunks(), which would otherwise count old leftovers.
+    existing_file_ids = [repository_file.id for repository_file in get_files_by_repository(db, repository.id)]
+    vector_data_access.delete_points_of_missing_files(repository.id, existing_file_ids)
+
     if not vector_data_access.has_chunks(repository.id):
         # Nothing is stored, whatever the keys say (e.g. Qdrant was wiped).
         # They must really be cleared, not just ignored: if this run stops

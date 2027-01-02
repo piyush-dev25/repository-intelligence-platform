@@ -17,6 +17,11 @@ def get_repository_by_id(db: Session, repository_id: int) -> Repository | None:
     return db.execute(statement).scalar_one_or_none()
 
 
+# Gets the ids of all repos, of every user.
+def get_all_repository_ids(db: Session) -> list[int]:
+    return list(db.execute(select(Repository.id)).scalars().all())
+
+
 # Gets every repo that belongs to a given user.
 def get_repositories_by_owner(db: Session, owner_id: int) -> list[Repository]:
     statement = select(Repository).where(Repository.owner_id == owner_id)

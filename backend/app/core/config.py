@@ -36,5 +36,8 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "@cf/qwen/qwen3-embedding-0.6b")
 EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", 1024))
 
 # Qdrant - the database the vectors are stored in and searched with.
+# Each Postgres database needs its OWN collection: at startup, the app deletes
+# the points of every repo it can't find in Postgres. If two databases shared
+# a collection, each would delete the other one's vectors.
 QDRANT_URL = os.getenv("QDRANT_URL", "http://localhost:6333")
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "code_chunks")

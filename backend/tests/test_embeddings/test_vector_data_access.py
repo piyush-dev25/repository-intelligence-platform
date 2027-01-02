@@ -128,6 +128,68 @@ def test_a_file_with_many_chunks_is_stored_completely(client):
     assert len(payloads(client)) == 150
 
 
+# --------------------------------------------------------------- cleanup
+
+# Adds a point that isn't a code chunk.
+def save_summary(client, repo_id, file_id):
+    client.upsert(COLLECTION, [models.PointStruct(
+        id=1, vector=[1.0, 0.0, 0.0, 0.0], payload={"repo_id": repo_id, "file_id": file_id, "type": "summary"},
+    )])
+
+
+# The (repo, file) pairs that still have points.
+def owners(client):
+    return {(p["repo_id"], p["file_id"]) for p in payloads(client)}
+
+
+def test_deleting_a_repo_removes_all_its_points_and_no_others(client):
+    save(1, 10, 3)
+    save(2, 20, 2)
+    save_summary(client, 1, 11)
+
+    store.delete_repository_points(1)
+    assert [p["repo_id"] for p in payloads(client)] == [2, 2]
+
+
+def test_missing_collection_is_nothing_to_clean_up(client):
+    client.delete_collection(COLLECTION)
+    store.delete_repository_points(1)
+    assert store.delete_points_of_missing_repositories([1]) is False
+
+
+def test_sweep_removes_only_repos_that_are_gone(client):
+    for repo_id in (1, 2, 3, 4):
+        save(repo_id, repo_id * 10, 2)
+    save_summary(client, 4, 41)
+
+    assert store.delete_points_of_missing_repositories([1, 3, 99]) is True
+    assert owners(client) == {(1, 10), (3, 30)}
+
+
+def test_sweep_refuses_an_empty_list(client):
+    save(1, 10, 2)
+    with pytest.raises(ValueError, match="Refusing"):
+        store.delete_points_of_missing_repositories([])
+    assert len(payloads(client)) == 2
+
+
+def test_points_of_removed_files_go_and_everything_else_stays(client):
+    save(1, 10, 2)
+    save(1, 11, 2)
+    save(1, 12, 1)
+    save(2, 11, 1)  # same file id in another repo
+
+    store.delete_points_of_missing_files(1, [10, 12])
+    assert owners(client) == {(1, 10), (1, 12), (2, 11)}
+
+
+def test_no_files_left_removes_all_points_of_that_repo_only(client):
+    save(1, 10, 2)
+    save(2, 20, 1)
+    store.delete_points_of_missing_files(1, [])
+    assert owners(client) == {(2, 20)}
+
+
 # -------------------------------------------------------------- searching
 
 def test_search_never_returns_another_repos_chunks(client):
