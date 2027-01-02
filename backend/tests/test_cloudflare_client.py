@@ -25,12 +25,12 @@ def waits(monkeypatch):
 
 
 # A client whose network is replaced by `reply(request)`.
-def make_client(reply, name="summary", model_setting="SUMMARY_MODEL"):
+def make_client(reply, name="summary", model_setting="SUMMARY_MODEL", **options):
     return CloudflareClient(
         name=name, model="@cf/some/model", model_setting=model_setting,
         account_id="account-1", api_token=TOKEN,
         not_configured_error=SetupError, daily_limit_error=QuotaError,
-        timeout_seconds=5, transport=httpx.MockTransport(reply),
+        timeout_seconds=5, transport=httpx.MockTransport(reply), **options,
     )
 
 
@@ -112,3 +112,26 @@ def test_an_echoed_token_is_blanked_out_of_errors(status, code):
         client.post("x", {})
     assert TOKEN not in str(caught.value)
     assert "[hidden]" in str(caught.value)
+
+
+def test_retries_can_be_turned_off(waits, capsys):
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(503)
+
+    with pytest.raises(RuntimeError, match="failed after 1 attempt: HTTP 503"):
+        make_client(reply, max_retries=0).post("x", {})
+    assert len(requests) == 1
+    assert waits == []
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("status, code", [(400, 5004), (403, 10000), (410, 5028), (429, 3036)])
+def test_cloudflares_message_can_be_hidden(status, code):
+    client = make_client(error_reply(status, code, f"could not process: {SENT_TEXT}"), hide_details=True)
+    with pytest.raises(Exception) as caught:
+        client.post("x", {})
+    assert f"HTTP {status} ({code})" in str(caught.value)
+    assert SENT_TEXT not in str(caught.value)

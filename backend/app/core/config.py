@@ -16,12 +16,15 @@ ACCESS_TOKEN_EXPIRE_MINUTES = int(
 # you'll likely point this at a real volume/bucket in production.
 REPO_STORAGE_DIR = os.getenv("REPO_STORAGE_DIR", "storage/repos")
 
-# API key for Groq - the LLM provider behind our abstraction layer.
+# API key for Groq - the LLM provider behind the chat.
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-# Which Groq model to use - kept configurable so switching models
-# doesn't require touching code.
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+# Chat models. Groq's limits are per model, so a small one understands the
+# question and a bigger one answers it. The fallback runs on Cloudflare and
+# takes over when Groq fails.
+CHAT_CLASSIFIER_MODEL = os.getenv("CHAT_CLASSIFIER_MODEL", "openai/gpt-oss-20b")
+CHAT_ANSWER_MODEL = os.getenv("CHAT_ANSWER_MODEL", "openai/gpt-oss-120b")
+CHAT_FALLBACK_MODEL = os.getenv("CHAT_FALLBACK_MODEL", "@cf/google/gemma-4-26b-a4b-it")
 
 # Cloudflare Workers AI - turns text into vectors and writes the summaries.
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")

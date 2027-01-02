@@ -2,7 +2,6 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from groq import AuthenticationError
 
 from app.models.repository import RepositoryStatus
 from app.services import file_analysis_service as analysis
@@ -10,7 +9,7 @@ from app.services.embeddings.embedding_service import EmbeddingNotConfiguredErro
 from app.services.embeddings.index_service import EmbeddingPassResult
 from app.services.graph import graph_service
 from app.services import llm_service as llm_module
-from app.services.llm_service import DailyLimitReached, LLMNotConfiguredError, LLMService
+from app.services.llm_service import DailyLimitReached, LLMNotConfiguredError
 
 # The make_repo fixture replaces this function; one test needs the real one.
 REAL_SUMMARIZE_FILE = analysis._summarize_file
@@ -430,26 +429,3 @@ def test_embedding_setup_problems_propagate(make_repo, monkeypatch, error):
         analysis.analyze_repository(None, repository)
     assert llm.calls == []
     assert set(store.knowledge) == {1}  # structure was saved before
-
-
-def test_llm_service_starts_without_key(monkeypatch):
-    monkeypatch.setattr(llm_module, "GROQ_API_KEY", None)
-
-    service = LLMService()  # must not raise
-
-    with pytest.raises(LLMNotConfiguredError):
-        service.generate("hello")
-
-
-def test_groq_auth_error_becomes_not_configured(monkeypatch):
-    def reject(**kwargs):
-        response = httpx.Response(401, request=httpx.Request("POST", "https://api.groq.com"))
-        raise AuthenticationError("invalid api key", response=response, body=None)
-
-    service = LLMService()
-    service.client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=reject)),
-    )
-
-    with pytest.raises(LLMNotConfiguredError):
-        service.generate("hello")

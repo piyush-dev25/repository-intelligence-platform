@@ -128,8 +128,8 @@ def cloudflare(monkeypatch):
         raise AssertionError("Summaries must not use Groq")
 
     fake = FakeCloudflare()
-    monkeypatch.setattr(module.LLMService, "generate", no_groq)
-    monkeypatch.setattr(module.LLMService, "_get_client", no_groq)
+    monkeypatch.setattr(module, "Groq", no_groq)
+    monkeypatch.setattr(module.ChatLLM, "generate_json", no_groq)
     monkeypatch.setattr(analysis, "summary_llm", fake.llm)
     return fake
 

@@ -1,14 +1,24 @@
-import time
+import json
 
 import httpx
-from groq import Groq
-from groq import RateLimitError, APIError, AuthenticationError
+from groq import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    Groq,
+    GroqError,
+    NotFoundError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 
 from app.core.config import (
+    CHAT_CLASSIFIER_MODEL,
+    CHAT_FALLBACK_MODEL,
     CLOUDFLARE_ACCOUNT_ID,
     CLOUDFLARE_API_TOKEN,
     GROQ_API_KEY,
-    GROQ_MODEL,
     SUMMARY_MODEL,
 )
 from app.services.cloudflare_client import CloudflareClient
@@ -18,6 +28,14 @@ SUMMARY_MAX_TOKENS = 1000
 
 # Writing takes the model longer than embedding does.
 SUMMARY_TIMEOUT_SECONDS = 120
+
+# Someone is waiting for the chat, so each provider gets one short try.
+CHAT_TIMEOUT_SECONDS = 15
+CHAT_JSON_MAX_TOKENS = 1000
+
+# How much the Groq model may "think" first. With "low" it sometimes left out
+# files a question names: 17 of 21 in the question eval, 19 with "medium".
+CHAT_JSON_REASONING_EFFORT = "medium"
 
 
 class DailyLimitReached(Exception):
@@ -33,48 +51,141 @@ class LLMNotConfiguredError(Exception):
     pass
 
 
-class LLMService:
-    # Doesn't touch the API key yet - so the app and tests can start
-    # without one. The key is checked on the first generate() call.
-    def __init__(self) -> None:
-        self.client: Groq | None = None
-        self.model = GROQ_MODEL
+# The chat's LLM. Asks Groq first; if that fails for any reason, asks
+# Cloudflare once. Its logs and errors only say what kind of failure it was,
+# never what a provider replied, because that could repeat the user's messages.
+class ChatLLM:
+    # Doesn't touch the credentials yet - so the app and tests can start
+    # without them. The transports let tests replace the network with fakes.
+    def __init__(
+        self,
+        groq_transport: httpx.BaseTransport | None = None,
+        cloudflare_transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.groq: Groq | None = None
+        self.cloudflare: CloudflareClient | None = None
+        self.groq_transport = groq_transport
+        self.cloudflare_transport = cloudflare_transport
 
-    # Creates the Groq client on first use and reuses it after that.
-    # Raises a clear setup error if the key is missing.
-    def _get_client(self) -> Groq:
-        if self.client is None:
+    # Sends the messages and returns the reply as a dict that should match the
+    # JSON schema. Only Groq guarantees the match, so callers must still check
+    # the fields. Raises DailyLimitReached or LLMNotConfiguredError only if
+    # that is the problem at BOTH providers, otherwise RuntimeError.
+    def generate_json(self, messages: list[dict], schema: dict) -> dict:
+        try:
+            return self._ask_groq(messages, schema)
+        except (DailyLimitReached, LLMNotConfiguredError, RuntimeError) as exc:
+            groq_error = exc
+        print(f"Chat: Groq failed ({groq_error}), using Cloudflare instead")
+
+        try:
+            return self._ask_cloudflare(messages, schema)
+        except (DailyLimitReached, LLMNotConfiguredError, RuntimeError) as exc:
+            cloudflare_error = exc
+
+        message = f"Both chat providers failed. Groq: {groq_error}. Cloudflare: {cloudflare_error}"
+        for error_type in (DailyLimitReached, LLMNotConfiguredError):
+            if isinstance(groq_error, error_type) and isinstance(cloudflare_error, error_type):
+                raise error_type(message)
+        raise RuntimeError(message)
+
+    # One try at Groq, which forces the reply to match the schema ("strict").
+    # `from None` keeps Groq's own error text out of printed tracebacks.
+    def _ask_groq(self, messages: list[dict], schema: dict) -> dict:
+        if self.groq is None:
             if not GROQ_API_KEY:
-                raise LLMNotConfiguredError("GROQ_API_KEY is not configured. Add it to backend/.env.")
-            self.client = Groq(api_key=GROQ_API_KEY)
-        return self.client
+                raise LLMNotConfiguredError("GROQ_API_KEY is missing")
+            self.groq = Groq(
+                api_key=GROQ_API_KEY,
+                timeout=CHAT_TIMEOUT_SECONDS,
+                max_retries=0,
+                http_client=httpx.Client(transport=self.groq_transport) if self.groq_transport else None,
+            )
+        try:
+            response = self.groq.chat.completions.create(
+                model=CHAT_CLASSIFIER_MODEL,
+                messages=messages,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": "reply", "strict": True, "schema": schema},
+                },
+                reasoning_effort=CHAT_JSON_REASONING_EFFORT,
+                temperature=0,
+                max_completion_tokens=CHAT_JSON_MAX_TOKENS,
+            )
+        except GroqError as exc:
+            raise _explain_groq_error(exc) from None
+        try:
+            return _read_json(response.choices[0].message.content)
+        except (AttributeError, IndexError, TypeError):
+            raise RuntimeError("unreadable reply") from None
 
-    def generate(self, prompt: str, max_retries: int = 3) -> str:
-        client = self._get_client()
-        for attempt in range(max_retries):
-            try:
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                return response.choices[0].message.content
-            except RateLimitError as exc:
-                if "per day" in str(exc).lower() or "rpd" in str(exc).lower():
-                    raise DailyLimitReached(str(exc)) from exc
-                if attempt == max_retries - 1:
-                    raise RuntimeError(f"LLM request failed after {max_retries} attempts: {exc}") from exc
-                time.sleep(2 ** attempt)
-            # Must come before APIError - AuthenticationError is a subclass of it.
-            except AuthenticationError as exc:
-                raise LLMNotConfiguredError(
-                    "Groq rejected the API key (authentication failed). Check GROQ_API_KEY in backend/.env."
-                ) from exc
-            except APIError as exc:
-                raise RuntimeError(f"LLM request failed: {exc}") from exc
+    # One try at Cloudflare. The fallback model has no strict JSON mode, so the
+    # schema is added to the last message as an instruction.
+    def _ask_cloudflare(self, messages: list[dict], schema: dict) -> dict:
+        if self.cloudflare is None:
+            self.cloudflare = CloudflareClient(
+                name="chat",
+                model=CHAT_FALLBACK_MODEL,
+                model_setting="CHAT_FALLBACK_MODEL",
+                account_id=CLOUDFLARE_ACCOUNT_ID,
+                api_token=CLOUDFLARE_API_TOKEN,
+                not_configured_error=LLMNotConfiguredError,
+                daily_limit_error=DailyLimitReached,
+                timeout_seconds=CHAT_TIMEOUT_SECONDS,
+                max_retries=0,
+                hide_details=True,
+                transport=self.cloudflare_transport,
+            )
+        instruction = (
+            "Reply with only one JSON object that matches this JSON schema, and nothing else:\n"
+            + json.dumps(schema)
+        )
+        last = messages[-1]
+        response = self.cloudflare.post("chat/completions", {
+            "messages": [*messages[:-1], {**last, "content": f"{last['content']}\n\n{instruction}"}],
+            "temperature": 0,
+            "max_tokens": CHAT_JSON_MAX_TOKENS,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        try:
+            return _read_json(response.json()["choices"][0]["message"]["content"])
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise RuntimeError("unreadable reply") from None
 
 
-# Writes the summaries, using Cloudflare. Same generate() as LLMService, so
-# callers don't need to know which provider is behind it.
+# Turns a Groq error into one of our own, with a short reason that is safe to
+# print. The order matters: the later classes are parents of the earlier ones.
+def _explain_groq_error(exc: GroqError) -> Exception:
+    if isinstance(exc, RateLimitError):
+        text = str(exc).lower()
+        if any(marker in text for marker in ("per day", "rpd", "tpd")):
+            return DailyLimitReached("rate limit per day")
+        return RuntimeError("rate limit per minute")
+    if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
+        return LLMNotConfiguredError(f"HTTP {exc.status_code}, check GROQ_API_KEY")
+    if isinstance(exc, NotFoundError):
+        return RuntimeError("HTTP 404, check CHAT_CLASSIFIER_MODEL")
+    if isinstance(exc, APIStatusError):
+        return RuntimeError(f"HTTP {exc.status_code}")
+    if isinstance(exc, APITimeoutError):
+        return RuntimeError("timeout")
+    if isinstance(exc, APIConnectionError):
+        return RuntimeError("no connection")
+    return RuntimeError(type(exc).__name__)
+
+
+# Reads the JSON object in a reply. Takes everything from the first "{" to the
+# last "}", because some models wrap it in ``` fences or add a sentence.
+def _read_json(text: str | None) -> dict:
+    text = text or ""
+    try:
+        return json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:  # no braces, or not valid JSON
+        raise RuntimeError("unreadable reply") from None
+
+
+# Writes the summaries, using Cloudflare.
 class CloudflareLLMService:
     # Doesn't touch the credentials yet - so the app and tests can start
     # without them. `transport` lets tests replace the network with a fake.
@@ -117,8 +228,8 @@ class CloudflareLLMService:
         return answer.strip()
 
 
-# Groq: reserved for the chat.
-llm_service = LLMService()
+# Groq, with Cloudflare as the fallback: everything the chat asks.
+chat_llm = ChatLLM()
 
 # Cloudflare: writes every file and repo summary.
 summary_llm = CloudflareLLMService()
